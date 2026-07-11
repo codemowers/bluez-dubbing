@@ -1,0 +1,32 @@
+# Git
+.git
+.gitignore
+
+# Python bytecode and caches
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# uv caches (built inside the image; don't copy from host)
+.uv_cache
+
+# Virtual environments
+.venv
+
+# Output and upload dirs (mounted as volumes at runtime)
+apps/backend/outs
+apps/backend/uploads
+apps/backend/cache
+
+# Dev / editor
+.env
+*.env.local
+.vscode
+.idea
+
+# Docs
+CONTRIBUTING.md
+README.md

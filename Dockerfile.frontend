@@ -1,0 +1,9 @@
+# Lightweight nginx image to serve the static frontend.
+FROM nginx:1.27-alpine
+
+COPY apps/frontend /usr/share/nginx/html
+
+# Proxy /api to the orchestrator; serve everything else as static.
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 80

@@ -1,0 +1,147 @@
+# Production-style local stack.
+# All backend services are on an isolated internal network;
+# only the frontend (port 5173) and orchestrator (port 8000) are reachable from the host.
+#
+# Prerequisites:
+#   cp .env.example .env   # then fill in HF_TOKEN
+#   docker compose up --build
+
+services:
+
+  asr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: asr
+    command: >
+      uv run --project apps/backend/services/asr
+      uvicorn app.main:app --host 0.0.0.0 --port 8001
+    expose:
+      - "8001"
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/apps/backend:/app
+    volumes:
+      - model-cache:/root/.cache
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/docs')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  translation:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: translation
+    command: >
+      uv run --project apps/backend/services/translation
+      uvicorn app.main:app --host 0.0.0.0 --port 8002
+    expose:
+      - "8002"
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/apps/backend:/app
+    volumes:
+      - model-cache:/root/.cache
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/docs')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: tts
+    command: >
+      uv run --project apps/backend/services/tts
+      uvicorn app.main:app --host 0.0.0.0 --port 8003
+    expose:
+      - "8003"
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/apps/backend:/app
+    volumes:
+      - model-cache:/root/.cache
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/docs')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SERVICE: orchestrator
+    command: >
+      uv run --project apps/backend/services/orchestrator
+      uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/apps/backend:/app
+      ASR_URL: http://asr:8001/v1/transcribe
+      TR_URL: http://translation:8002/v1/translate
+      TTS_URL: http://tts:8003/v1/synthesize
+      ORCHESTRATOR_ALLOWED_ORIGINS: "*"
+    volumes:
+      - model-cache:/root/.cache
+      - outs:/app/apps/backend/outs
+      - uploads:/app/apps/backend/uploads
+    depends_on:
+      asr:
+        condition: service_healthy
+      translation:
+        condition: service_healthy
+      tts:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/options')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - orchestrator
+    networks:
+      - internal
+    restart: unless-stopped
+
+volumes:
+  model-cache:
+  outs:
+  uploads:
+
+networks:
+  internal:
+    driver: bridge
