@@ -1,0 +1,38 @@
+# Shared storage for job outputs and uploaded media.
+# Both the orchestrator and frontend (for /outs serving) mount outs-pvc.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: outs-pvc
+  namespace: bluez-dubbing
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: uploads-pvc
+  namespace: bluez-dubbing
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi
+---
+# Model weights cache — ReadWriteOnce is fine; only one pod writes at a time.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache-pvc
+  namespace: bluez-dubbing
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi

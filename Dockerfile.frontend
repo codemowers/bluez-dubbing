@@ -1,9 +1,16 @@
-# Lightweight nginx image to serve the static frontend.
 FROM nginx:1.27-alpine
 
+# Copy static assets
 COPY apps/frontend /usr/share/nginx/html
 
-# Proxy /api to the orchestrator; serve everything else as static.
+# nginx config: listen on 8080 (non-root compatible), proxy /api and /outs
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 
-EXPOSE 80
+# Allow nginx to bind 8080 as non-root
+RUN chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d \
+  && chmod -R g+w /var/cache/nginx /var/log/nginx \
+  && touch /var/run/nginx.pid \
+  && chown nginx:nginx /var/run/nginx.pid
+
+USER nginx
+EXPOSE 8080

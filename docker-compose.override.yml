@@ -1,12 +1,10 @@
-# Development overrides — bind-mount the source tree and enable hot reload.
-# Applied automatically by `docker compose up`; use `docker compose -f docker-compose.yml up`
-# to skip and run the production-style images.
+# Development overrides — bind-mount source and enable hot reload.
+# Applied automatically by `docker compose up`.
+# Skip with: docker compose -f docker-compose.yml up
 
 services:
 
   asr:
-    build:
-      target: base
     volumes:
       - .:/app
       - model-cache:/root/.cache
@@ -15,8 +13,6 @@ services:
       uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
 
   translation:
-    build:
-      target: base
     volumes:
       - .:/app
       - model-cache:/root/.cache
@@ -25,8 +21,6 @@ services:
       uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
 
   tts:
-    build:
-      target: base
     volumes:
       - .:/app
       - model-cache:/root/.cache
@@ -35,8 +29,6 @@ services:
       uvicorn app.main:app --host 0.0.0.0 --port 8003 --reload
 
   orchestrator:
-    build:
-      target: base
     volumes:
       - .:/app
       - model-cache:/root/.cache
@@ -47,10 +39,5 @@ services:
       uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
   frontend:
-    # In dev, serve the raw HTML directly via Python's http.server
-    # so edits to apps/frontend are reflected without rebuild.
-    build:
-      context: .
-      dockerfile: Dockerfile.frontend
     volumes:
       - ./apps/frontend:/usr/share/nginx/html:ro

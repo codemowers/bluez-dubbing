@@ -1,6 +1,6 @@
 # Production-style local stack.
 # All backend services are on an isolated internal network;
-# only the frontend (port 5173) and orchestrator (port 8000) are reachable from the host.
+# only the frontend (port 5173) and orchestrator (port 8000) reach the host.
 #
 # Prerequisites:
 #   cp .env.example .env   # then fill in HF_TOKEN
@@ -12,11 +12,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        SERVICE: asr
-    command: >
-      uv run --project apps/backend/services/asr
-      uvicorn app.main:app --host 0.0.0.0 --port 8001
+      target: final-asr
     expose:
       - "8001"
     env_file: .env
@@ -38,11 +34,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        SERVICE: translation
-    command: >
-      uv run --project apps/backend/services/translation
-      uvicorn app.main:app --host 0.0.0.0 --port 8002
+      target: final-translation
     expose:
       - "8002"
     env_file: .env
@@ -64,11 +56,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        SERVICE: tts
-    command: >
-      uv run --project apps/backend/services/tts
-      uvicorn app.main:app --host 0.0.0.0 --port 8003
+      target: final-tts
     expose:
       - "8003"
     env_file: .env
@@ -90,11 +78,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        SERVICE: orchestrator
-    command: >
-      uv run --project apps/backend/services/orchestrator
-      uvicorn app.main:app --host 0.0.0.0 --port 8000
+      target: final-orchestrator
     ports:
       - "8000:8000"
     env_file: .env
