@@ -1145,6 +1145,728 @@ async def finalize_media(
 
 
 
+async def dub(
+    video_url: str,
+    target_work: str = Query(
+        "dub",
+        description="Target work type, e.g., 'dub': for full dubbing or 'sub': for subtitles only",
+    ),
+    target_langs: Optional[List[str] | str] = Query(None),
+    source_lang: Optional[str] = None,
+    min_speakers: Optional[int] = None,
+    max_speakers: Optional[int] = None,
+    sep_model: str = Query("melband_roformer_big_beta5e.ckpt"),
+    asr_model: str = Query("whisperx"),
+    tr_model: str = Query("facebook_m2m100"),
+    tts_model: str = Query("chatterbox"),
+    audio_sep: bool = Query(True, description="Whether to perform audio source separation"),
+    perform_vad_trimming: bool = Query(True, description="Whether to perform VAD-based silence trimming after TTS"),
+    translation_strategy: str = Query(
+        "default",
+        description="Translation strategy to use: either translate directly over the short ASR aligned segments or translate the full text and then align the translated result after",
+    ),
+    dubbing_strategy: str = Query(
+        "default",
+        description="Dubbing strategy to use, either translation over (original audio ducked) or full replacement",
+    ),
+    sophisticated_dub_timing: bool = Query(
+        True,
+        description="Whether to use sophisticated timing for full replacement dubbing strategy",
+    ),
+    subtitle_style: Optional[str] = Query(
+        None,
+        description="Subtitle style preset: default, minimal, bold, netflix",
+    ),
+    persist_intermediate: bool = Query(
+        True,
+        description="Persist intermediate artifacts (disable for lower latency and disk usage)",
+    ),
+    involve_mode: bool = Query(
+        False,
+        description="Enable involve-mode workflow with manual transcription review between stages.",
+    ),
+    run_id: Optional[str] = Query(
+        None,
+        description="Optional run identifier when invoked from the job runner (required for involve mode).",
+    ),
+):
+    """
+    Complete dubbing pipeline orchestrator.
+    """
+
+    if involve_mode and not run_id:
+        raise HTTPException(400, "Involve mode requires an active run context (run_id).")
+
+    original_source = video_url
+    video_url = video_url.strip()
+    if target_work == "sub" and subtitle_style is None:
+        subtitle_style = "default_mobile"
+    if dubbing_strategy != "translation_over":
+        dubbing_strategy = "full_replacement" # other values default to full_replacement
+
+    source_lang = (source_lang or "").strip() or None
+    target_languages = normalize_language_codes((list(target_langs)) if target_langs else [])
+
+    sep_model = (sep_model or "").strip()
+
+    requested_tr_model = (tr_model or "").strip()
+    requested_tts_model = (tts_model or "").strip()
+
+    asr_model = resolve_model_choice(asr_model, ASR_WORKERS, source_lang, fallback= general_cfg.get("default_models", {}).get("asr", "whisperx"))
+
+    translation_models_by_lang: Dict[str, str] = {}
+    tts_models_by_lang: Dict[str, str] = {}
+    per_language_models: Dict[str, Dict[str, str]] = {}
+    for lang in target_languages:
+        translation_models_by_lang[lang] = resolve_model_choice(
+            requested_tr_model,
+            TR_WORKERS,
+            lang or source_lang,
+            fallback= general_cfg.get("default_models", {}).get("tr", "deep_translator"),
+        )
+        tts_models_by_lang[lang] = resolve_model_choice(
+            requested_tts_model,
+            TTS_WORKERS,
+            lang,
+            fallback= general_cfg.get("default_models", {}).get("tts", "chatterbox"),
+        )
+
+    selected_models = {
+        "asr": asr_model,
+        "translation": translation_models_by_lang,
+        "tts": tts_models_by_lang,
+        "separation": sep_model,
+    }
+
+    if translation_strategy not in TRANSLATION_STRATEGIES:
+        translation_strategy = TRANSLATION_STRATEGIES[0]
+    if dubbing_strategy not in DUBBING_STRATEGIES:
+        dubbing_strategy = DUBBING_STRATEGIES[0]
+
+    workspace = WorkspaceManager.create(OUTS, persist_intermediate)
+    step_timer = StepTimer()
+    client = get_http_client()
+
+    subtitles_dir: Optional[Path] = None
+
+    resolved_video_path, media_digest = await prepare_media_source(video_url, workspace)
+    source_media_local_path: Optional[Path] = resolved_video_path
+
+    source_has_video = await has_video_stream(resolved_video_path) # better check to avoid issues with audio-only inputs being treated as videos
+
+    if not source_has_video:
+        target_work = "dub"
+        subtitle_style = None
+        dubbing_strategy = "full_replacement"
+
+    if workspace.persist_intermediate:
+        preprocessing_dir = workspace.ensure_dir("preprocessing")
+    else:
+        preprocessing_dir = workspace.make_temp_dir("preprocessing")
+
+    raw_audio_path = preprocessing_dir / "raw_audio.wav"
+
+    cancelled = False
+
+    try:
+        raw_audio_cached = False
+        raw_audio_cache_token: Optional[str] = None
+        if media_digest:
+            raw_audio_cache_token = raw_audio_cache_key(media_digest)
+            raw_audio_cached = await load_cached_raw_audio(raw_audio_cache_token, raw_audio_path)
+            if raw_audio_cached:
+                logger.info("Loaded raw audio from cache for media digest %s", media_digest)
+
+        if not raw_audio_cached:
+            with step_timer.time("extract_audio"):
+                await extract_audio_to_workspace(str(resolved_video_path), raw_audio_path)
+            if raw_audio_cache_token:
+                await store_raw_audio_cache(raw_audio_cache_token, raw_audio_path)
+
+        raw_audio_duration = get_audio_duration(raw_audio_path)
+
+        vocals_path: Optional[Path] = None
+        background_path: Optional[Path] = None
+
+        vocal_for_transcript = general_cfg.get("vocal_only_for_transcription", True)
+        logger.info("Vocal only for transcription: %s", vocal_for_transcript)
+
+        if target_work != "sub" or vocal_for_transcript: # in subtitle-only mode, no need to separate audio for now: in future we might want to do it for better ASR performance if we succeed to implement automatic noise level detection
+            with step_timer.time("audio_separation"):
+
+                vocals_path, background_path, dubbing_strategy = await maybe_run_audio_separation(
+                    preprocessing_dir,
+                    raw_audio_path,
+                    sep_model,
+                    audio_sep,
+                    dubbing_strategy,
+                )
+
+        transcript_audio = vocals_path if vocals_path and vocal_for_transcript else raw_audio_path
+
+        with step_timer.time("asr"):
+            raw_asr_result, aligned_asr_result = await run_asr_step(
+                client,
+                transcript_audio,
+                asr_model,
+                source_lang,
+                min_speakers,
+                max_speakers,
+                perform_alignment=not involve_mode,
+            )
+
+        original_raw_dump = raw_asr_result.model_dump()
+        asr_raw_path = ""
+
+        if involve_mode:
+            languages_set: set[str] = set()
+            for worker in ASR_WORKERS.values():
+                worker_langs = getattr(worker, "languages", None)
+                if worker_langs:
+                    for lang in worker_langs:
+                        normalized = (lang or "").strip().lower()
+                        if normalized:
+                            languages_set.add(normalized)
+            for segment in raw_asr_result.segments:
+                normalized = (segment.lang or "").strip().lower()
+                if normalized:
+                    languages_set.add(normalized)
+            available_languages = sorted(languages_set)
+            TRANSCRIPTION_REVIEW_SESSIONS[run_id] = TranscriptionReviewSession(
+                run_id=run_id,
+                audio_duration=raw_audio_duration,
+                audio_path=raw_asr_result.audio_url or str(raw_audio_path),
+                languages=available_languages,
+                tolerance=TRANSCRIPTION_SEGMENT_TOLERANCE,
+            )
+            emit_progress({
+                "type": "transcription_review",
+                "run_id": run_id,
+                "raw": original_raw_dump,
+                "languages": available_languages,
+                "duration": raw_audio_duration,
+                "tolerance": TRANSCRIPTION_SEGMENT_TOLERANCE,
+                "artifacts": {"raw_path": asr_raw_path},
+            })
+            emit_progress({"type": "status", "event": "awaiting_transcription_review"})
+            reviewed_result = await wait_for_transcription_review(run_id)
+    
+            merged_extra = dict(raw_asr_result.extra or {})
+            merged_extra.update(reviewed_result.extra or {})
+            reviewed_result.extra = merged_extra
+            if not reviewed_result.audio_url:
+                reviewed_result.audio_url = raw_asr_result.audio_url or str(raw_audio_path)
+            if not reviewed_result.language:
+                reviewed_result.language = raw_asr_result.language
+
+            reviewed_result.segments = sorted(
+                reviewed_result.segments,
+                key=lambda seg: seg.start if seg.start is not None else 0.0,
+            )
+
+            raw_asr_result = reviewed_result
+            raw_asr_result.extra.setdefault("enable_diarization", True)
+            aligned_asr_result = await align_asr_transcription(
+                client,
+                asr_model,
+                raw_asr_result,
+                diarize=True,
+            )
+            emit_progress({"type": "transcription_review_complete", "run_id": run_id})
+
+        asr_raw_path = workspace.maybe_dump_json("asr/asr_0_result.json", raw_asr_result.model_dump())
+
+        source_lang = raw_asr_result.language or source_lang
+        
+
+        if aligned_asr_result is None:
+            raise HTTPException(500, "ASR alignment result missing after transcription stage.")
+
+        initial_aligned_dump = aligned_asr_result.model_dump()
+        asr_aligned_path = ""
+
+        if involve_mode:
+            speakers = sorted({seg.speaker_id for seg in aligned_asr_result.segments if seg.speaker_id})
+            emit_progress(
+                {
+                    "type": "alignment_review",
+                    "run_id": run_id,
+                    "aligned": initial_aligned_dump,
+                    "speakers": speakers,
+                    "artifacts": {
+                        "aligned_path": asr_aligned_path,
+                        "raw_path": asr_raw_path,
+                    },
+                }
+            )
+            emit_progress({"type": "status", "event": "awaiting_alignment_review"})
+            reviewed_alignment = await wait_for_alignment_review(run_id)
+
+            merged_extra = dict(aligned_asr_result.extra or {})
+            merged_extra.update(reviewed_alignment.extra or {})
+            reviewed_alignment.extra = merged_extra
+            if not reviewed_alignment.audio_url:
+                reviewed_alignment.audio_url = aligned_asr_result.audio_url or raw_asr_result.audio_url
+            if not reviewed_alignment.language:
+                reviewed_alignment.language = aligned_asr_result.language or raw_asr_result.language
+            
+            reviewed_alignment.segments = sorted(
+                reviewed_alignment.segments,
+                key=lambda seg: seg.start if seg.start is not None else 0.0,
+            )
+            aligned_asr_result = reviewed_alignment
+            emit_progress({"type": "alignment_review_complete", "run_id": run_id})
+
+        asr_aligned_path = workspace.maybe_dump_json(
+            "asr/asr_0_aligned_result.json",
+            aligned_asr_result.model_dump(),
+        )
+
+        srt_path_0 = ""
+        vtt_path_0 = ""
+        subtitles_dir: Optional[Path] = None
+
+        if subtitle_style is not None:
+            with step_timer.time("subtitles_original"):
+
+                if workspace.persist_intermediate:
+                    subtitles_dir = workspace.ensure_dir("subtitles")
+                else:
+                    subtitles_dir = workspace.make_temp_dir("subtitles")
+
+                srt_path_0, vtt_path_0 = build_subtitles_from_asr_result(
+                    data=aligned_asr_result.model_dump(),
+                    output_dir=subtitles_dir,
+                    custom_name="original",
+                    formats=["srt", "vtt"],
+                    mobile_mode=subtitle_style.split("_")[-1] == "mobile",
+                )
+
+        translation_mode = translation_strategy.split("_")[0]
+        segments_for_translation = (
+            raw_asr_result.model_dump()["segments"]
+            if translation_mode == "long"
+            else aligned_asr_result.model_dump()["segments"]
+        )
+
+        languages_to_process = target_languages
+        default_language = target_languages[0] if target_languages else (source_lang if target_work == "sub" else None)
+
+        subtitles_per_language: Dict[str, Dict[str, Dict[str, str]]] = {}
+        language_payloads: Dict[str, Dict[str, Any]] = {}
+
+        srt_path_1 = srt_path_0
+        vtt_path_1 = vtt_path_0
+        final_video_path = str(resolved_video_path) if source_has_video else ""
+        default_audio_path = ""
+        default_speech_track = ""
+
+        subtitle_style_prefix = subtitle_style.split("_")[0] if subtitle_style is not None else ""
+        subtitle_mobile_mode = subtitle_style.split("_")[-1] == "mobile" if subtitle_style is not None else False
+        style = STYLE_PRESETS.get(subtitle_style_prefix, STYLE_PRESETS["default"]) if subtitle_style is not None else None
+
+        if target_work == "sub":
+            # subtitles-only
+            if languages_to_process:
+                for lang in languages_to_process:
+                    with step_timer.time(f"translation[{lang}]"):
+                        tr_result = await run_translation_step(
+                            client,
+                            translation_models_by_lang.get(lang, general_cfg.get("default_models", {}).get("tr", "facebook_m2m100")),
+                            segments_for_translation,
+                            source_lang,
+                            lang,
+                        )
+                    workspace.maybe_dump_json(
+                        f"translation/{lang}/translation_result.json",
+                        tr_result.model_dump(),
+                    )
+
+                    if translation_mode == "long" and len(aligned_asr_result.segments) > 1:
+                        with step_timer.time(f"translation_alignment[{lang}]"):
+                            tr_result = await align_translation_segments(
+                                tr_result,
+                                raw_asr_result,
+                                aligned_asr_result,
+                                translation_strategy,
+                                lang,
+                            )
+                        workspace.maybe_dump_json(
+                            f"translation/{lang}/translation_aligned_W_origin_result.json",
+                            tr_result.model_dump(),
+                        )
+
+                    if subtitle_style is not None and subtitles_dir:
+                        trans_srt, trans_vtt = build_subtitles_from_asr_result(
+                            data=tr_result.model_dump(),
+                            output_dir=subtitles_dir,
+                            custom_name=f"dubbed_{lang}",
+                            formats=["srt", "vtt"],
+                            mobile_mode=subtitle_mobile_mode,
+                        )
+                        subtitles_per_language[lang] = {"aligned": {"srt": trans_srt, "vtt": trans_vtt}}
+
+                if default_language and default_language in subtitles_per_language:
+                    align = subtitles_per_language[default_language]["aligned"]
+                    srt_path_1 = align.get("srt", srt_path_1)
+                    vtt_path_1 = align.get("vtt", vtt_path_1)
+
+            dubbed_path = resolved_video_path
+            final_output = (
+                workspace.file_path(f"subtitled_video_{default_language or source_lang}_with_{subtitle_style_prefix}_subs.mp4")
+                if subtitle_style is not None
+                else None
+            )
+
+            with step_timer.time("final_pass"):
+                await finalize_media(
+                    str(resolved_video_path),
+                    None,
+                    dubbed_path,
+                    final_output,
+                    Path(vtt_path_1) if vtt_path_1 else None,
+                    style,
+                    subtitle_mobile_mode,
+                    dubbing_strategy,
+                )
+
+            final_video_path = str(final_output) if final_output else str(dubbed_path)
+        else:
+            # dubbing
+            if not languages_to_process:
+                raise HTTPException(400, "At least one target language must be specified for dubbing")
+
+            async def process_language(lang: str) -> Tuple[str, Dict[str, Any]]:
+                lang_suffix = f"[{lang}]"
+                translation_model_key = translation_models_by_lang.get(lang, general_cfg.get("default_models", {}).get("tr", "facebook_m2m100"))
+                tts_model_key = tts_models_by_lang.get(lang, general_cfg.get("default_models", {}).get("tts", "chatterbox"))
+                per_language_models[lang] = {"translation": translation_model_key, "tts": tts_model_key}
+
+                with step_timer.time(f"translation{lang_suffix}"):
+                    tr_result = await run_translation_step(
+                        client,
+                        translation_model_key,
+                        segments_for_translation,
+                        source_lang,
+                        lang,
+                    )
+                
+
+                if translation_mode == "long" and len(aligned_asr_result.segments) > 1:
+                    with step_timer.time(f"translation_alignment{lang_suffix}"):
+                        tr_result = await align_translation_segments(
+                            tr_result,
+                            raw_asr_result,
+                            aligned_asr_result,
+                            translation_strategy,
+                            lang,
+                        )
+                    tr_aligned_origin_path = workspace.maybe_dump_json(
+                        f"translation/{lang}/translation_aligned_W_origin_result.json",
+                        tr_result.model_dump(),
+                    )
+                else:
+                    tr_aligned_origin_path = ""
+
+                ensure_segment_ids(tr_result)
+
+                tr_result.audio_url = str(vocals_path) if vocals_path else str(raw_audio_path) # use vocal if available because it's cleaner for cloning
+
+                if workspace.persist_intermediate:
+                    prompt_audio_dir = workspace.ensure_dir(f"prompts/{lang}")
+                else:
+                    prompt_audio_dir = workspace.make_temp_dir(f"prompts_{lang}")
+                with step_timer.time(f"prompt_attachment{lang_suffix}"):
+                    updated = await run_in_thread(
+                        attach_segment_audio_clips,
+                        asr_dump=tr_result.model_dump(),
+                        output_dir=prompt_audio_dir,
+                        min_duration= general_cfg.get("prompt_attachment", {}).get("min_duration", 1.0),
+                        max_duration= general_cfg.get("prompt_attachment", {}).get("max_duration", 40.0),
+                        one_per_speaker=True,
+                    )
+                tr_result_local = ASRResponse(**updated)
+
+                if workspace.persist_intermediate:
+                    tts_output_dir = workspace.ensure_dir(f"tts/{lang}")
+                else:
+                    tts_output_dir = workspace.make_temp_dir(f"tts_{lang}")
+                with step_timer.time(f"tts{lang_suffix}"):
+                    tts_result = await synthesize_tts(client, tts_model_key, tr_result_local, lang, tts_output_dir)
+                
+
+                if involve_mode:
+                    await run_tts_review_session(
+                        run_id=run_id,
+                        language=lang,
+                        tts_model=tts_model_key,
+                        workspace_path=tts_output_dir,
+                        translation=tr_result_local,
+                        tts_result=tts_result,
+                    )
+
+                tr_out_path = workspace.maybe_dump_json(
+                    f"translation/{lang}/translation_result.json",
+                    tr_result_local.model_dump(),
+                )
+
+                tts_out_path = workspace.maybe_dump_json(
+                    f"tts/{lang}/tts_result.json",
+                    tts_result.model_dump(),
+                )
+
+                if perform_vad_trimming:
+                    if workspace.persist_intermediate:
+                        vad_dir = workspace.ensure_dir(f"vad_trimmed/{lang}")
+                    else:
+                        vad_dir = workspace.make_temp_dir(f"vad_trimmed_{lang}")
+                    with step_timer.time(f"tts_vad_trim{lang_suffix}"):
+                        tts_result = await trim_tts_segments(tts_result, vad_dir)
+                    workspace.maybe_dump_json(
+                        f"tts/{lang}/tts_result.json",
+                        tts_result.model_dump(),
+                    )
+
+                if workspace.persist_intermediate or not source_has_video:
+                    audio_processing_dir = workspace.ensure_dir(f"audio_processing/{lang}")
+                else:
+                    audio_processing_dir = workspace.make_temp_dir(f"audio_processing_{lang}")
+
+                
+                speech_track = audio_processing_dir / f"dubbed_speech_track_{lang}.wav"
+                with step_timer.time(f"audio_concatenate{lang_suffix}"):
+                    concatenated_path, translation_segments = await concatenate_segments(
+                        tts_result.model_dump()["segments"],
+                        speech_track,
+                        target_duration=raw_audio_duration,
+                        translation_segments=tr_result_local.model_dump()["segments"],
+                    )
+                final_audio_path = Path(concatenated_path)
+
+                if dubbing_strategy == "full_replacement" and background_path:
+                    with step_timer.time(f"audio_overlay{lang_suffix}"):
+                        final_audio_path = audio_processing_dir / f"final_dubbed_audio_{lang}.wav"
+                        await overlay_segments_on_background(
+                            tts_result.model_dump()["segments"],
+                            background_path=background_path,
+                            output_path=final_audio_path,
+                            sophisticated=sophisticated_dub_timing,
+                            speech_track=speech_track,
+                        )
+                else:
+                    logger.info("Using translation-over dubbing strategy for language %s", lang)
+
+                aligned_srt = ""
+                aligned_vtt = ""
+                if subtitle_style is not None:
+                    with step_timer.time(f"dubbed_alignment{lang_suffix}"):
+                        aligned_tts = await align_dubbed_audio(
+                            client,
+                            asr_model,
+                            tr_result_local,
+                            translation_segments,
+                            final_audio_path,
+                        )
+                    tr_aligned_tts_path = workspace.maybe_dump_json(
+                        f"translation/{lang}/translation_aligned_W_dubbedvoice_result.json",
+                        aligned_tts.model_dump(),
+                    )
+                    if subtitles_dir:
+                        aligned_srt, aligned_vtt = build_subtitles_from_asr_result(
+                            data=aligned_tts.model_dump(),
+                            output_dir=subtitles_dir,
+                            custom_name=f"dubbed_{lang}",
+                            formats=["srt", "vtt"],
+                            mobile_mode=subtitle_mobile_mode,
+                        )
+                else:
+                    tr_aligned_tts_path = ""
+
+                final_video_out: str = ""
+                if source_has_video:
+                    dubbed_path = workspace.file_path(f"dubbed_video_{lang}.mp4")
+                    final_output = (
+                        workspace.file_path(f"dubbed_video_{lang}_with_{subtitle_style_prefix}_subs.mp4")
+                        if subtitle_style is not None
+                        else None
+                    )
+                    with step_timer.time(f"final_pass[{lang}]"):
+                        await finalize_media(
+                            str(resolved_video_path),
+                            final_audio_path,
+                            dubbed_path,
+                            final_output,
+                            Path(aligned_vtt) if aligned_vtt else None,
+                            style,
+                            subtitle_mobile_mode,
+                            dubbing_strategy,
+                        )
+                    final_video_out = str(final_output) if final_output else str(dubbed_path)
+                else:
+                    final_video_out = str(final_audio_path)
+                    
+                payload = {
+                    "final_video_path": final_video_out,
+                    "final_audio_path": str(final_audio_path) if final_audio_path else "",
+                    "speech_track": str(speech_track),
+                    "subtitles": {"aligned": {"srt": aligned_srt, "vtt": aligned_vtt}},
+                    "intermediate_files": {
+                        "translation": tr_out_path,
+                        "translation_aligned_W_origin": tr_aligned_origin_path,
+                        "translation_aligned_W_dubbedvoice": tr_aligned_tts_path,
+                        "tts": tts_out_path,
+                    },
+                    "models": {"translation": translation_model_key, "tts": tts_model_key},
+                }
+                return lang, payload
+
+            results = await asyncio.gather(*(process_language(lang) for lang in languages_to_process))
+            for lang, payload in results:
+                language_payloads[lang] = payload
+                aligned = payload.get("subtitles", {}).get("aligned", {})
+                if aligned:
+                    subtitles_per_language[lang] = {"aligned": aligned}
+
+            primary_payload = None
+            if default_language and default_language in language_payloads:
+                primary_payload = language_payloads[default_language]
+            elif language_payloads:
+                default_language = next(iter(language_payloads))
+                primary_payload = language_payloads[default_language]
+
+            if primary_payload:
+                final_video_path = primary_payload.get("final_video_path", final_video_path)
+                default_audio_path = primary_payload.get("final_audio_path", "")
+                default_speech_track = primary_payload.get("speech_track", "")
+                aligned = primary_payload.get("subtitles", {}).get("aligned", {})
+                srt_path_1 = aligned.get("srt", srt_path_1)
+                vtt_path_1 = aligned.get("vtt", vtt_path_1)
+
+        def keep_if_persistent(path: Optional[str | Path]) -> str:
+            if not path:
+                return ""
+            return str(path) if (workspace.persist_intermediate or not source_has_video) else ""
+
+        default_audio_path = keep_if_persistent(default_audio_path)
+        default_speech_track = keep_if_persistent(default_speech_track)
+
+        language_outputs_serialized: Dict[str, Dict[str, Any]] = {}
+        for lang, payload in language_payloads.items():
+            aligned = payload.get("subtitles", {}).get("aligned", {})
+            intermediate_serialized = {
+                key: keep_if_persistent(value)
+                for key, value in (payload.get("intermediate_files") or {}).items()
+            }
+            language_outputs_serialized[lang] = {
+                "final_video_path": payload.get("final_video_path", ""),
+                "final_audio_path": keep_if_persistent(payload.get("final_audio_path")),
+                "speech_track": keep_if_persistent(payload.get("speech_track")),
+                "subtitles": {
+                    "aligned": {
+                        "srt": keep_if_persistent(aligned.get("srt")),
+                        "vtt": keep_if_persistent(aligned.get("vtt")),
+                    }
+                },
+                "intermediate_files": intermediate_serialized,
+                "models": payload.get("models", per_language_models.get(lang, {})),
+            }
+
+        for lang, subs in subtitles_per_language.items():
+            aligned = subs.get("aligned", {})
+            existing = language_outputs_serialized.setdefault(
+                lang,
+                {
+                    "final_video_path": final_video_path if default_language == lang else "",
+                    "final_audio_path": "",
+                    "speech_track": "",
+                    "subtitles": {},
+                    "intermediate_files": {},
+                    "models": per_language_models.get(lang, {}),
+                },
+            )
+            existing.setdefault("subtitles", {})
+            existing["subtitles"]["aligned"] = {
+                "srt": keep_if_persistent(aligned.get("srt")),
+                "vtt": keep_if_persistent(aligned.get("vtt")),
+            }
+
+        subtitles_per_language_payload = {
+            lang: data.get("subtitles", {})
+            for lang, data in language_outputs_serialized.items()
+            if data.get("subtitles")
+        }
+
+        if per_language_models:
+            selected_models["per_language"] = per_language_models
+
+        default_intermediate = (language_outputs_serialized.get(default_language) or {}).get("intermediate_files", {})
+
+        intermediate_files_payload: Dict[str, Any] = {
+            "asr_original": keep_if_persistent(asr_raw_path),
+            "asr_aligned": keep_if_persistent(asr_aligned_path),
+            "translation": default_intermediate.get("translation", ""),
+            "translation_aligned_W_origin": default_intermediate.get("translation_aligned_W_origin", ""),
+            "translation_aligned_W_dubbedvoice": default_intermediate.get("translation_aligned_W_dubbedvoice", ""),
+            "tts": default_intermediate.get("tts", ""),
+            "vocals": keep_if_persistent(vocals_path),
+            "background": keep_if_persistent(background_path),
+            "per_language": {
+                lang: data["intermediate_files"] for lang, data in language_outputs_serialized.items()
+            },
+        }
+
+        subtitles_payload: Dict[str, Any] = {
+            "original": {"srt": keep_if_persistent(srt_path_0), "vtt": keep_if_persistent(vtt_path_0)},
+            "aligned": {"srt": keep_if_persistent(srt_path_1), "vtt": keep_if_persistent(vtt_path_1)},
+        }
+        if subtitles_per_language_payload:
+            subtitles_payload["per_language"] = {
+                lang: {"aligned": subs.get("aligned", {})}
+                for lang, subs in subtitles_per_language_payload.items()
+                if subs.get("aligned")
+            }
+
+        final_result: Dict[str, Any] = {
+            "workspace_id": workspace.workspace_id,
+            "final_video_path": final_video_path,
+            "final_audio_path": default_audio_path,
+            "speech_track": default_speech_track,
+            "source_media": original_source,
+            "source_video": keep_if_persistent(source_media_local_path),
+            "source_media_local_path": str(source_media_local_path) if source_media_local_path else "",
+            "default_language": default_language,
+            "available_languages": list(language_outputs_serialized.keys()),
+            "language_outputs": language_outputs_serialized,
+            "models": selected_models,
+            "subtitles": subtitles_payload,
+            "intermediate_files": intermediate_files_payload,
+            "timings": step_timer.timings,
+        }
+
+        workspace.maybe_dump_json("final_result.json", final_result)
+
+        return final_result
+
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Pipeline failed: %s", exc)
+        raise HTTPException(500, f"Pipeline failed: {exc}") from exc
+    finally:
+        if not workspace.persist_intermediate:
+            for path in workspace.temp_dirs:
+                shutil.rmtree(path, ignore_errors=True)
+            temp_root = workspace.workspace / "_temp"
+            shutil.rmtree(temp_root, ignore_errors=True)
+        if cancelled:
+            try:
+                shutil.rmtree(workspace.workspace, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to remove workspace %s after cancellation", workspace.workspace, exc_info=True)
+
 @app.on_event("startup")
 async def startup_event() -> None:
     timeout = httpx.Timeout(connect=10.0, read=1200.0, write=10.0, pool=None)
