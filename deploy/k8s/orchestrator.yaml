@@ -1,0 +1,90 @@
+# The orchestrator is based on beveradb/audio-separator which ships
+# audio-separator, ffmpeg, rubberband, torch, and onnxruntime pre-installed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: bluez-dubbing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+    spec:
+      automountServiceAccountToken: false
+      # audio-separator upstream image runs as root by default;
+      # override to non-root once confirmed working.
+      containers:
+        - name: orchestrator
+          image: ghcr.io/codemowers/bluez-dubbing/orchestrator:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PYTHONPATH
+              value: /app/apps/backend:/app
+            - name: ASR_URL
+              value: http://asr:8001/v1/transcribe
+            - name: TR_URL
+              value: http://translation:8002/v1/translate
+            - name: TTS_URL
+              value: http://tts:8003/v1/synthesize
+            - name: ORCHESTRATOR_ALLOWED_ORIGINS
+              value: "*"
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: bluez-secrets
+                  key: HF_TOKEN
+          volumeMounts:
+            - name: outs
+              mountPath: /app/apps/backend/outs
+            - name: uploads
+              mountPath: /app/apps/backend/uploads
+            - name: model-cache
+              mountPath: /root/.cache
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "4Gi"
+            limits:
+              memory: "16Gi"
+          livenessProbe:
+            httpGet:
+              path: /api/options
+              port: 8000
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /api/options
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 10
+      volumes:
+        - name: outs
+          persistentVolumeClaim:
+            claimName: outs-pvc
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: uploads-pvc
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: bluez-dubbing
+spec:
+  selector:
+    app: orchestrator
+  ports:
+    - port: 8000
+      targetPort: 8000

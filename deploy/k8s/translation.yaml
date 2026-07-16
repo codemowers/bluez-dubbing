@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: translation
+  namespace: bluez-dubbing
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: translation
+  template:
+    metadata:
+      labels:
+        app: translation
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: translation
+          image: ghcr.io/codemowers/bluez-dubbing/translation:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8002
+          env:
+            - name: PYTHONPATH
+              value: /app/apps/backend:/app
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: bluez-secrets
+                  key: HF_TOKEN
+          volumeMounts:
+            - name: model-cache
+              mountPath: /root/.cache
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "2Gi"
+            limits:
+              memory: "8Gi"
+          livenessProbe:
+            httpGet:
+              path: /docs
+              port: 8002
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /docs
+              port: 8002
+            initialDelaySeconds: 30
+            periodSeconds: 10
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: translation
+  namespace: bluez-dubbing
+spec:
+  selector:
+    app: translation
+  ports:
+    - port: 8002
+      targetPort: 8002

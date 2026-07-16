@@ -76,9 +76,7 @@ from services.tts.app.registry import WORKERS as TTS_WORKERS
 
 logger = logging.getLogger("bluez.orchestrator")
 if not logger.handlers:
-    # Read from control center config (default to INFO if not set)
     log_level = general_cfg.get("log_level", "INFO").upper()
-    # Configure logging
     logging.basicConfig(level=getattr(logging, log_level, logging.INFO))
 
 API_PREFIX = "/api"
@@ -105,9 +103,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ASR_URL = "http://localhost:8001/v1/transcribe"
-TR_URL = "http://localhost:8002/v1/translate"
-TTS_URL = "http://localhost:8003/v1/synthesize"
+# Service URLs — override via environment for Docker / container deployments.
+# Defaults keep the original localhost:800x behaviour for bare-metal / Makefile use.
+ASR_URL = os.getenv("ASR_URL", "http://localhost:8001/v1/transcribe")
+TR_URL = os.getenv("TR_URL", "http://localhost:8002/v1/translate")
+TTS_URL = os.getenv("TTS_URL", "http://localhost:8003/v1/synthesize")
 
 OUTS = BASE / "outs"
 SEPARATION_CACHE = BASE / "cache" / "audio_separation"
@@ -419,7 +419,6 @@ def emit_progress(event: Dict[str, Any]) -> None:
 #-------------------------------------------------------------------------------------------------------------#
 
 async def persist_uploaded_file(file: UploadFile, uploads_dir: Path) -> Path:
-    # Offload large upload hashing/copying work so we don't block the event loop for UI requests.
     return await asyncio.to_thread(_persist_uploaded_file_sync, file, uploads_dir)
 
 async def load_cached_raw_audio(cache_key: str, target_path: Path) -> bool:
@@ -539,7 +538,6 @@ async def run_subprocess(cmd: List[str], *, description: str) -> subprocess.Comp
 
 async def has_video_stream(path: str | Path) -> bool:
     p = Path(path)
-    # quick short-circuit by extension
     if p.suffix.lower() in AUDIO_EXTENSIONS:
         return False
     cmd = [
@@ -692,7 +690,6 @@ async def extract_audio_to_workspace(source_url: str, raw_audio_path: Path) -> N
         raise HTTPException(500, "Audio extraction produced an empty file")
     
 
-# find a way to delete the cached files after some time or size limit
 async def load_cached_separation(cache_key: str, vocals_target: Path, background_target: Path) -> bool:
     cache_dir = SEPARATION_CACHE / cache_key
     vocals_cache = cache_dir / "vocals.wav"
@@ -711,7 +708,6 @@ async def store_separation_cache(cache_key: str, vocals_source: Path, background
     await run_in_thread(shutil.copy, vocals_source, cache_dir / "vocals.wav")
     await run_in_thread(shutil.copy, background_source, cache_dir / "background.wav")
 
-# see if we can implement automatic noise level detection in future improvements work. to judge if separation is needed for some tasks
 async def maybe_run_audio_separation(
     preprocessing_dir: Path,
     raw_audio_path: Path,
@@ -719,7 +715,7 @@ async def maybe_run_audio_separation(
     audio_sep: bool,
     dubbing_strategy: str,
 ) -> Tuple[Optional[Path], Optional[Path], str]:
-    if not audio_sep and dubbing_strategy != "full_replacement": # here we just supposed that if audio separation is disabled and the strategy is not full replacement we don't need to do separation
+    if not audio_sep and dubbing_strategy != "full_replacement":
         return None, None, dubbing_strategy
     
     vocals_path = preprocessing_dir / "vocals.wav"
@@ -895,7 +891,7 @@ async def run_tts_review_session(
     if key in TTS_REVIEW_SESSIONS:
         raise HTTPException(409, "TTS review already in progress for this run and language.")
 
-    translation_map: Dict[str, Segment] = {seg.segment_id: seg for seg in translation.segments if seg.segment_id} # used to access the value linked to the id in 0(1)
+    translation_map: Dict[str, Segment] = {seg.segment_id: seg for seg in translation.segments if seg.segment_id}
     segments_state: Dict[str, SegmentAudioOut] = { seg.segment_id: seg for seg in tts_result.segments if seg.segment_id}
     
     worker = TTS_WORKERS.get(tts_model)
@@ -974,7 +970,7 @@ async def regenerate_tts_segment_audio(
     segment_id: str,
     text: str,
     lang: Optional[str],
-    audio_prompt_url: Optional[str] = None, # if we want to give different audio prompt than the original one
+    audio_prompt_url: Optional[str] = None,
 ) -> SegmentAudioOut:
     seg_lock = session.segment_locks.get(segment_id)
     if seg_lock is None:
@@ -1149,463 +1145,6 @@ async def finalize_media(
 
 
 
-@app.on_event("startup")
-async def startup_event() -> None:
-    timeout = httpx.Timeout(connect=10.0, read=1200.0, write=10.0, pool=None) # think changing the value of the pool in the future for more robustness
-    app.state.http_client = httpx.AsyncClient(timeout=timeout)
-    OUTS.mkdir(parents=True, exist_ok=True)
-    SEPARATION_CACHE.mkdir(parents=True, exist_ok=True)
-    RAW_AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-
-
-@app.on_event("shutdown")
-async def shutdown_event() -> None:
-    client = getattr(app.state, "http_client", None)
-    if client:
-        await client.aclose()
-
-
-@app.get(OPTIONS_ROUTE)
-async def pipeline_options() -> JSONResponse:
-    return JSONResponse(
-        {
-            "asr_models": list_worker_models(ASR_WORKERS),
-            "translation_models": list_worker_models(TR_WORKERS),
-            "tts_models": list_worker_models(TTS_WORKERS),
-            "audio_separation_models": list_audio_separation_models(),
-            "translation_strategies": TRANSLATION_STRATEGIES,
-            "dubbing_strategies": DUBBING_STRATEGIES,
-            "subtitle_styles": sorted(STYLE_PRESETS.keys()),
-        }
-    )
-
-
-@app.get(FILE_ROUTE)
-async def pipeline_file(path: str) -> FileResponse:
-    resolved = Path(path).resolve()
-    try:
-        resolved.relative_to(OUTS)
-    except ValueError as exc:
-        raise HTTPException(403, "Invalid path") from exc
-
-    if not resolved.exists() or not resolved.is_file():
-        raise HTTPException(404, "File not found")
-    return FileResponse(resolved)
-
-
-@app.post(RELEASE_ROUTE)
-async def pipeline_release_media(token: str = Form(...)) -> JSONResponse:
-    token = (token or "").strip()
-    if not token:
-        return JSONResponse({"status": "ignored"})
-    try:
-        target = resolve_cached_media_token(token)
-    except HTTPException:
-        return JSONResponse({"status": "invalid"}, status_code=200)
-    if target.exists():
-        cleanup_cached_media_path(target)
-        return JSONResponse({"status": "released"})
-    return JSONResponse({"status": "missing"})
-
-
-@app.post(STOP_ROUTE)
-async def pipeline_stop(run_id: str = Form(...)) -> JSONResponse:
-    run_id = (run_id or "").strip()
-    if not run_id:
-        raise HTTPException(400, "run_id is required")
-    task = ACTIVE_JOBS.get(run_id)
-    if task is None:
-        return JSONResponse({"status": "missing"})
-    if task.done():
-        ACTIVE_JOBS.pop(run_id, None)
-        return JSONResponse({"status": "completed"})
-    task.cancel()
-    return JSONResponse({"status": "cancelling"})
-
-
-@app.post(f"{JOBS_PREFIX}/transcription_review")
-async def pipeline_submit_transcription_review(review: TranscriptionReviewRequest) -> JSONResponse:
-    run_id = (review.run_id or "").strip()
-    if not run_id:
-        raise HTTPException(400, "run_id is required")
-    future = TRANSCRIPTION_REVIEW_WAITERS.get(run_id)
-    if future is None:
-        raise HTTPException(404, "No pending transcription review for this run.")
-    if future.done():
-        raise HTTPException(409, "Transcription review already submitted for this run.")
-    session = TRANSCRIPTION_REVIEW_SESSIONS.get(run_id)
-    audio_duration = session.audio_duration if session else None
-    tolerance = session.tolerance if session else TRANSCRIPTION_SEGMENT_TOLERANCE
-    if audio_duration is not None and audio_duration <= tolerance:
-        audio_duration = None
-
-    allowed_languages = set((session.languages or []) if session else [])
-    segments = review.transcription.segments or []
-    sanitized: List[Segment] = []
-    for segment in segments:
-        start_raw = segment.start if segment.start is not None else 0.0
-        end_raw = segment.end if segment.end is not None else start_raw
-        try:
-            start = float(start_raw)
-        except (TypeError, ValueError):
-            raise HTTPException(400, f"Invalid start time for segment {segment.segment_id or '?'}")
-        try:
-            end = float(end_raw)
-        except (TypeError, ValueError):
-            raise HTTPException(400, f"Invalid end time for segment {segment.segment_id or '?'}")
-        if audio_duration is not None:
-            if start < -tolerance or start > audio_duration + tolerance:
-                raise HTTPException(
-                    400,
-                    f"Segment start {start:.3f}s exceeds audio bounds (duration {audio_duration:.3f}s).",
-                )
-            if end < -tolerance or end > audio_duration + tolerance:
-                raise HTTPException(
-                    400,
-                    f"Segment end {end:.3f}s exceeds audio bounds (duration {audio_duration:.3f}s).",
-                )
-            start = max(0.0, min(start, audio_duration + tolerance))
-            end = max(0.0, min(end, audio_duration + tolerance))
-        if end < start:
-            if end + tolerance >= start:
-                end = start
-            else:
-                raise HTTPException(400, f"Segment end {end:.3f}s precedes start {start:.3f}s.")
-        text = (segment.text or "").strip()
-        lang = (segment.lang or "").strip().lower() or None
-        if lang:
-            allowed_languages.add(lang)
-        segment.start = round(start, 3)
-        segment.end = round(end, 3)
-        segment.text = text
-        segment.lang = lang
-        segment.words = None
-        sanitized.append(segment)
-    sanitized.sort(key=lambda seg: seg.start if seg.start is not None else 0.0)
-    review.transcription.segments = sanitized
-    ensure_segment_ids(review.transcription)
-    TRANSCRIPTION_REVIEW_SESSIONS.pop(run_id, None)
-    future.set_result(review.transcription)
-    return JSONResponse({"status": "accepted"})
-
-
-@app.post(f"{JOBS_PREFIX}/alignment_review")
-async def pipeline_submit_alignment_review(review: AlignmentReviewRequest) -> JSONResponse:
-    run_id = (review.run_id or "").strip()
-    if not run_id:
-        raise HTTPException(400, "run_id is required")
-    future = ALIGNMENT_REVIEW_WAITERS.get(run_id)
-    if future is None:
-        raise HTTPException(404, "No pending alignment review for this run.")
-    if future.done():
-        raise HTTPException(409, "Alignment review already submitted for this run.")
-    future.set_result(review.alignment)
-    return JSONResponse({"status": "accepted"})
-
-
-@app.post(f"{JOBS_PREFIX}/tts_review")
-async def pipeline_submit_tts_review(review: TTSReviewRequest) -> JSONResponse:
-    run_id = (review.run_id or "").strip()
-    if not run_id:
-        raise HTTPException(400, "run_id is required")
-    key = tts_session_key(run_id, review.language)
-    session = TTS_REVIEW_SESSIONS.get(key)
-    if session is None:
-        raise HTTPException(404, "No pending TTS review for this run and language.")
-    future = session.future
-    if future.done():
-        raise HTTPException(409, "TTS review already submitted for this language.")
-
-    updates = {item.segment_id: item for item in review.segments}
-    async with session.lock:
-        for segment in session.translation.values():
-            if not segment.segment_id:
-                continue
-            update = updates.get(segment.segment_id)
-            if not update:
-                continue
-            segment.text = update.text.strip()
-            if update.lang:
-                segment.lang = update.lang
-            state = session.segments.get(segment.segment_id)
-            if state:
-                state.text = segment.text
-                state.lang = segment.lang or state.lang
-        for audio_segment in session.tts_response.segments:
-            if not audio_segment.segment_id:
-                continue
-            update = updates.get(audio_segment.segment_id)
-            if not update:
-                continue
-            if update.lang:
-                audio_segment.lang = update.lang
-    if not future.done():
-        future.set_result(True)
-    emit_progress(
-        {
-            "type": "tts_review_complete",
-            "run_id": run_id,
-            "language": review.language,
-        }
-    )
-    return JSONResponse({"status": "accepted"})
-
-
-@app.post(f"{JOBS_PREFIX}/tts_review/regenerate")
-async def pipeline_regenerate_tts_segment(
-    run_id: str = Form(...),
-    segment_id: str = Form(...),
-    text: str = Form(...),
-    language: Optional[str] = Form(None),
-    lang: Optional[str] = Form(None),
-    audio_prompt_file: Optional[UploadFile] = File(None),
-) -> JSONResponse:
-    run_id = (run_id or "").strip()
-    if not run_id:
-        raise HTTPException(400, "run_id is required")
-    if not segment_id:
-        raise HTTPException(400, "segment_id is required")
-    key = tts_session_key(run_id, language)
-    session = TTS_REVIEW_SESSIONS.get(key)
-    if session is None:
-        raise HTTPException(404, "No pending TTS review for this run and language.")
-    if session.future.done():
-        raise HTTPException(409, "TTS review already submitted for this language.")
-
-    # Handle custom audio prompt upload if provided
-    audio_prompt_url = None
-    if audio_prompt_file and audio_prompt_file.filename:
-        try:
-            # Store the uploaded audio file in the session workspace
-            audio_prompts_dir = session.workspace / "audio_prompts"
-            audio_prompts_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Generate a safe filename
-            safe_name = f"{segment_id}_{safe_filename(audio_prompt_file.filename)}"
-            audio_prompt_path = audio_prompts_dir / safe_name
-            
-            # Save the uploaded file
-            with audio_prompt_path.open("wb") as dest:
-                content = await audio_prompt_file.read()
-                dest.write(content)
-            
-            audio_prompt_url = str(audio_prompt_path)
-            logger.info(f"Custom audio prompt uploaded for segment {segment_id}: {audio_prompt_url}")
-        except Exception as exc:
-            logger.warning(f"Failed to process audio prompt upload: {exc}")
-            # Continue without custom prompt if upload fails
-
-    state = await regenerate_tts_segment_audio(session, segment_id, text, lang, audio_prompt_url)
-    segment_payload = serialize_tts_review_segment(state)
-    emit_progress(
-        {
-            "type": "tts_review_regenerated",
-            "run_id": run_id,
-            "language": language,
-            "segment": segment_payload,
-        }
-    )
-    return JSONResponse({"status": "ok", "segment": segment_payload})
-
-
-@app.post(RUN_ROUTE)
-async def pipeline_run(
-        file: UploadFile | None = File(None),
-        video_url: Optional[str] = Form(None),
-        target_work: str = Form("dub"),
-        target_langs: Optional[List[str]] = Form(None),
-        source_lang: Optional[str] = Form(None),
-        min_speakers: Optional[int] = Form(None),
-        max_speakers: Optional[int] = Form(None),
-        reuse_media_token: Optional[str] = Form(None),
-        asr_model: Optional[str] = Form("auto"),
-        tr_model: Optional[str] = Form("auto"),
-        tts_model: Optional[str] = Form("auto"),
-        sep_model: Optional[str] = Form("auto"),
-        audio_sep: str = Form("true"),
-        perform_vad_trimming: str = Form("true"),
-        translation_strategy: str = Form("default"),
-        dubbing_strategy: str = Form("default"),
-        sophisticated_dub_timing: str = Form("true"),
-        subtitle_style: Optional[str] = Form(None),
-        persist_intermediate: str = Form("false"),
-        involve_mode: str = Form("false"),
-    ) -> StreamingResponse:
-        uploads_dir = UPLOADS_DIR
-        uploads_dir.mkdir(parents=True, exist_ok=True) # ensure uploads dir exists, just in case normally should be there already because of app startup
-
-        provided_video_url = (video_url or "").strip() or None
-        source_media: Optional[str] = None
-        upload_path: Optional[Path] = None
-        upload_token: Optional[str] = None
-        remote_input_used = False
-        subtitle_style = (subtitle_style or "").strip() or None # since the Ui might send empty string we convert it to None here
-        if sep_model == "auto":
-            sep_model = general_cfg.get("default_models", {}).get("sep", "melband_roformer_big_beta5e.ckpt")
-
-        if file and file.filename:
-            upload_path = await persist_uploaded_file(file, uploads_dir)
-            source_media = str(upload_path)
-            upload_token = str(upload_path.relative_to(uploads_dir))
-        elif provided_video_url:
-            source_media = provided_video_url
-            remote_input_used = True
-        elif reuse_media_token:
-            cached_path = resolve_cached_media_token(reuse_media_token)
-            if not cached_path.exists():
-                raise HTTPException(400, "Cached media not found; please re-upload your file.")
-            source_media = str(cached_path)
-            upload_token = str(Path(reuse_media_token))
-        else:
-            raise HTTPException(400, "Provide either a media file or a video link.")
-
-        run_id = str(uuid.uuid4())
-        queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-
-        def report(event: Dict[str, Any]) -> None:
-            try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
-                logger.debug("Progress queue full; dropping event: %s", event)
-
-        async def run_pipeline() -> None:
-            nonlocal upload_token
-            await queue.put({"type": "run_id", "run_id": run_id})
-            token = PROGRESS_REPORTER.set(report)
-            try:
-                result = await dub(
-                    video_url=str(source_media),
-                    target_work=target_work,
-                    target_langs=target_langs,
-                    source_lang=source_lang,
-                    min_speakers=min_speakers,
-                    max_speakers=max_speakers,
-                    sep_model=sep_model,
-                    asr_model=asr_model,
-                    tr_model=tr_model,
-                    tts_model=tts_model,
-                    audio_sep=parse_bool(audio_sep),
-                    perform_vad_trimming=parse_bool(perform_vad_trimming),
-                    translation_strategy=translation_strategy,
-                    dubbing_strategy=dubbing_strategy,
-                    sophisticated_dub_timing=parse_bool(sophisticated_dub_timing),
-                    subtitle_style=subtitle_style,
-                    persist_intermediate=parse_bool(persist_intermediate),
-                    involve_mode=parse_bool(involve_mode),
-                    run_id=run_id,
-                )
-                if not upload_token:
-                    local_source = Path(result.get("source_media_local_path", "") or "")
-                    if local_source.exists():
-                        if remote_input_used:
-                            digest = hashlib.sha1((provided_video_url or str(local_source)).encode("utf-8")).hexdigest()
-                            cache_dir = uploads_dir / "remote" / digest
-                            cache_dir.mkdir(parents=True, exist_ok=True)
-                            cache_target = cache_dir / local_source.name
-                        else:
-                            cache_target = uploads_dir / local_source.name
-                        cache_target.parent.mkdir(parents=True, exist_ok=True)
-                        if local_source.resolve() != cache_target.resolve():
-                            await run_in_thread(shutil.copy2, local_source, cache_target)
-                        upload_token = str(cache_target.relative_to(uploads_dir))
-                languages_payload = {}
-                language_outputs = result.get("language_outputs") or {}
-                for lang, data in language_outputs.items():
-                    subtitles_aligned = data.get("subtitles", {}).get("aligned", {})
-                    intermediate_payload = {}
-                    for key, value in (data.get("intermediate_files") or {}).items():
-                        intermediate_payload[key] = build_file_payload(value)
-                    languages_payload[lang] = {
-                        "final_video": build_file_payload(data.get("final_video_path")),
-                        "final_audio": build_file_payload(data.get("final_audio_path")),
-                        "speech_track": build_file_payload(data.get("speech_track")),
-                        "subtitles": {
-                            "aligned": {
-                                "srt": build_file_payload(subtitles_aligned.get("srt")),
-                                "vtt": build_file_payload(subtitles_aligned.get("vtt")),
-                            }
-                        },
-                        "intermediate_files": intermediate_payload,
-                        "models": data.get("models", {}),
-                    }
-
-                def build_subtitle_section(section: Dict[str, Any]) -> Dict[str, Optional[Dict[str, str]]]:
-                    return {
-                        "srt": build_file_payload(section.get("srt")),
-                        "vtt": build_file_payload(section.get("vtt")),
-                    }
-
-                subtitles_result = result.get("subtitles", {}) or {}
-                subtitles_payload = {
-                    "original": build_subtitle_section(subtitles_result.get("original", {})),
-                    "aligned": build_subtitle_section(subtitles_result.get("aligned", {})),
-                }
-                per_language_subtitles = {}
-                for lang, subs in (subtitles_result.get("per_language") or {}).items():
-                    per_language_subtitles[lang] = {
-                        key: build_subtitle_section(values) for key, values in subs.items()
-                    }
-                if per_language_subtitles:
-                    subtitles_payload["per_language"] = per_language_subtitles
-
-                payload = {
-                    "type": "result",
-                    "result": {
-                        "run_id": run_id,
-                        "workspace_id": result.get("workspace_id"),
-                        "source_media": result.get("source_media"),
-                        "source_video": build_file_payload(result.get("source_video")),
-                        "final_video": build_file_payload(result.get("final_video_path")),
-                        "final_audio": build_file_payload(result.get("final_audio_path")),
-                        "speech_track": build_file_payload(result.get("speech_track")),
-                        "subtitles": subtitles_payload,
-                        "default_language": result.get("default_language"),
-                        "available_languages": result.get("available_languages", []),
-                        "languages": languages_payload,
-                        "models": result.get("models", {}),
-                        "timings": result.get("timings", {}),
-                        "upload_token": upload_token,
-                        "source_media_local_path": result.get("source_media_local_path"),
-                    },
-                }
-                await queue.put(payload)
-            except asyncio.CancelledError:
-                await queue.put({"type": "cancelled", "run_id": run_id})
-                raise
-            except HTTPException as exc:
-                await queue.put({"type": "error", "status": exc.status_code, "message": exc.detail})
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Pipeline run failed: %s", exc)
-                await queue.put({"type": "error", "message": str(exc)})
-            finally:
-                PROGRESS_REPORTER.reset(token)
-                await queue.put({"type": "complete"})
-
-        async def event_stream():
-            task = asyncio.create_task(run_pipeline())
-            ACTIVE_JOBS[run_id] = task
-            try:
-                while True:
-                    event = await queue.get()
-                    yield f"data: {json.dumps(event)}\n\n"
-                    if event.get("type") == "complete":
-                        break
-            finally:
-                ACTIVE_JOBS.pop(run_id, None)
-                if not task.done():
-                    task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    logger.exception("Pipeline task raised after completion", exc_info=True)
-
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-
-@app.post("/v1/dub")
 async def dub(
     video_url: str,
     target_work: str = Query(
@@ -2327,3 +1866,435 @@ async def dub(
                 shutil.rmtree(workspace.workspace, ignore_errors=True)
             except Exception:  # noqa: BLE001
                 logger.warning("Failed to remove workspace %s after cancellation", workspace.workspace, exc_info=True)
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    timeout = httpx.Timeout(connect=10.0, read=1200.0, write=10.0, pool=None)
+    app.state.http_client = httpx.AsyncClient(timeout=timeout)
+    OUTS.mkdir(parents=True, exist_ok=True)
+    SEPARATION_CACHE.mkdir(parents=True, exist_ok=True)
+    RAW_AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.on_event("shutdown")
+async def shutdown_event() -> None:
+    client = getattr(app.state, "http_client", None)
+    if client:
+        await client.aclose()
+
+
+@app.get(OPTIONS_ROUTE)
+async def pipeline_options() -> JSONResponse:
+    return JSONResponse(
+        {
+            "asr_models": list_worker_models(ASR_WORKERS),
+            "translation_models": list_worker_models(TR_WORKERS),
+            "tts_models": list_worker_models(TTS_WORKERS),
+            "audio_separation_models": list_audio_separation_models(),
+            "translation_strategies": TRANSLATION_STRATEGIES,
+            "dubbing_strategies": DUBBING_STRATEGIES,
+            "subtitle_styles": sorted(STYLE_PRESETS.keys()),
+        }
+    )
+
+
+@app.get(FILE_ROUTE)
+async def pipeline_file(path: str) -> FileResponse:
+    resolved = Path(path).resolve()
+    try:
+        resolved.relative_to(OUTS)
+    except ValueError as exc:
+        raise HTTPException(403, "Invalid path") from exc
+
+    if not resolved.exists() or not resolved.is_file():
+        raise HTTPException(404, "File not found")
+    return FileResponse(resolved)
+
+
+@app.post(RELEASE_ROUTE)
+async def pipeline_release_media(token: str = Form(...)) -> JSONResponse:
+    token = (token or "").strip()
+    if not token:
+        return JSONResponse({"status": "ignored"})
+    try:
+        target = resolve_cached_media_token(token)
+    except HTTPException:
+        return JSONResponse({"status": "invalid"}, status_code=200)
+    if target.exists():
+        cleanup_cached_media_path(target)
+        return JSONResponse({"status": "released"})
+    return JSONResponse({"status": "missing"})
+
+
+@app.post(STOP_ROUTE)
+async def pipeline_stop(run_id: str = Form(...)) -> JSONResponse:
+    run_id = (run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    task = ACTIVE_JOBS.get(run_id)
+    if task is None:
+        return JSONResponse({"status": "missing"})
+    if task.done():
+        ACTIVE_JOBS.pop(run_id, None)
+        return JSONResponse({"status": "completed"})
+    task.cancel()
+    return JSONResponse({"status": "cancelling"})
+
+
+@app.post(f"{JOBS_PREFIX}/transcription_review")
+async def pipeline_submit_transcription_review(review: TranscriptionReviewRequest) -> JSONResponse:
+    run_id = (review.run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    future = TRANSCRIPTION_REVIEW_WAITERS.get(run_id)
+    if future is None:
+        raise HTTPException(404, "No pending transcription review for this run.")
+    if future.done():
+        raise HTTPException(409, "Transcription review already submitted for this run.")
+    session = TRANSCRIPTION_REVIEW_SESSIONS.get(run_id)
+    audio_duration = session.audio_duration if session else None
+    tolerance = session.tolerance if session else TRANSCRIPTION_SEGMENT_TOLERANCE
+    if audio_duration is not None and audio_duration <= tolerance:
+        audio_duration = None
+
+    allowed_languages = set((session.languages or []) if session else [])
+    segments = review.transcription.segments or []
+    sanitized: List[Segment] = []
+    for segment in segments:
+        start_raw = segment.start if segment.start is not None else 0.0
+        end_raw = segment.end if segment.end is not None else start_raw
+        try:
+            start = float(start_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Invalid start time for segment {segment.segment_id or '?'}")
+        try:
+            end = float(end_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Invalid end time for segment {segment.segment_id or '?'}")
+        if audio_duration is not None:
+            if start < -tolerance or start > audio_duration + tolerance:
+                raise HTTPException(
+                    400,
+                    f"Segment start {start:.3f}s exceeds audio bounds (duration {audio_duration:.3f}s).",
+                )
+            if end < -tolerance or end > audio_duration + tolerance:
+                raise HTTPException(
+                    400,
+                    f"Segment end {end:.3f}s exceeds audio bounds (duration {audio_duration:.3f}s).",
+                )
+            start = max(0.0, min(start, audio_duration + tolerance))
+            end = max(0.0, min(end, audio_duration + tolerance))
+        if end < start:
+            if end + tolerance >= start:
+                end = start
+            else:
+                raise HTTPException(400, f"Segment end {end:.3f}s precedes start {start:.3f}s.")
+        text = (segment.text or "").strip()
+        lang = (segment.lang or "").strip().lower() or None
+        if lang:
+            allowed_languages.add(lang)
+        segment.start = round(start, 3)
+        segment.end = round(end, 3)
+        segment.text = text
+        segment.lang = lang
+        segment.words = None
+        sanitized.append(segment)
+    sanitized.sort(key=lambda seg: seg.start if seg.start is not None else 0.0)
+    review.transcription.segments = sanitized
+    ensure_segment_ids(review.transcription)
+    TRANSCRIPTION_REVIEW_SESSIONS.pop(run_id, None)
+    future.set_result(review.transcription)
+    return JSONResponse({"status": "accepted"})
+
+
+@app.post(f"{JOBS_PREFIX}/alignment_review")
+async def pipeline_submit_alignment_review(review: AlignmentReviewRequest) -> JSONResponse:
+    run_id = (review.run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    future = ALIGNMENT_REVIEW_WAITERS.get(run_id)
+    if future is None:
+        raise HTTPException(404, "No pending alignment review for this run.")
+    if future.done():
+        raise HTTPException(409, "Alignment review already submitted for this run.")
+    future.set_result(review.alignment)
+    return JSONResponse({"status": "accepted"})
+
+
+@app.post(f"{JOBS_PREFIX}/tts_review")
+async def pipeline_submit_tts_review(review: TTSReviewRequest) -> JSONResponse:
+    run_id = (review.run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    key = tts_session_key(run_id, review.language)
+    session = TTS_REVIEW_SESSIONS.get(key)
+    if session is None:
+        raise HTTPException(404, "No pending TTS review for this run and language.")
+    future = session.future
+    if future.done():
+        raise HTTPException(409, "TTS review already submitted for this language.")
+
+    updates = {item.segment_id: item for item in review.segments}
+    async with session.lock:
+        for segment in session.translation.values():
+            if not segment.segment_id:
+                continue
+            update = updates.get(segment.segment_id)
+            if not update:
+                continue
+            segment.text = update.text.strip()
+            if update.lang:
+                segment.lang = update.lang
+            state = session.segments.get(segment.segment_id)
+            if state:
+                state.text = segment.text
+                state.lang = segment.lang or state.lang
+        for audio_segment in session.tts_response.segments:
+            if not audio_segment.segment_id:
+                continue
+            update = updates.get(audio_segment.segment_id)
+            if not update:
+                continue
+            if update.lang:
+                audio_segment.lang = update.lang
+    if not future.done():
+        future.set_result(True)
+    emit_progress(
+        {
+            "type": "tts_review_complete",
+            "run_id": run_id,
+            "language": review.language,
+        }
+    )
+    return JSONResponse({"status": "accepted"})
+
+
+@app.post(f"{JOBS_PREFIX}/tts_review/regenerate")
+async def pipeline_regenerate_tts_segment(
+    run_id: str = Form(...),
+    segment_id: str = Form(...),
+    text: str = Form(...),
+    language: Optional[str] = Form(None),
+    lang: Optional[str] = Form(None),
+    audio_prompt_file: Optional[UploadFile] = File(None),
+) -> JSONResponse:
+    run_id = (run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    if not segment_id:
+        raise HTTPException(400, "segment_id is required")
+    key = tts_session_key(run_id, language)
+    session = TTS_REVIEW_SESSIONS.get(key)
+    if session is None:
+        raise HTTPException(404, "No pending TTS review for this run and language.")
+    if session.future.done():
+        raise HTTPException(409, "TTS review already submitted for this language.")
+
+    audio_prompt_url = None
+    if audio_prompt_file and audio_prompt_file.filename:
+        try:
+            audio_prompts_dir = session.workspace / "audio_prompts"
+            audio_prompts_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = f"{segment_id}_{safe_filename(audio_prompt_file.filename)}"
+            audio_prompt_path = audio_prompts_dir / safe_name
+            with audio_prompt_path.open("wb") as dest:
+                content = await audio_prompt_file.read()
+                dest.write(content)
+            audio_prompt_url = str(audio_prompt_path)
+            logger.info(f"Custom audio prompt uploaded for segment {segment_id}: {audio_prompt_url}")
+        except Exception as exc:
+            logger.warning(f"Failed to process audio prompt upload: {exc}")
+
+    state = await regenerate_tts_segment_audio(session, segment_id, text, lang, audio_prompt_url)
+    segment_payload = serialize_tts_review_segment(state)
+    emit_progress(
+        {
+            "type": "tts_review_regenerated",
+            "run_id": run_id,
+            "language": language,
+            "segment": segment_payload,
+        }
+    )
+    return JSONResponse({"status": "ok", "segment": segment_payload})
+
+
+@app.post(RUN_ROUTE)
+async def pipeline_run(
+        file: UploadFile | None = File(None),
+        video_url: Optional[str] = Form(None),
+        target_work: str = Form("dub"),
+        target_langs: Optional[List[str]] = Form(None),
+        source_lang: Optional[str] = Form(None),
+        min_speakers: Optional[int] = Form(None),
+        max_speakers: Optional[int] = Form(None),
+        reuse_media_token: Optional[str] = Form(None),
+        asr_model: Optional[str] = Form("auto"),
+        tr_model: Optional[str] = Form("auto"),
+        tts_model: Optional[str] = Form("auto"),
+        sep_model: Optional[str] = Form("auto"),
+        audio_sep: str = Form("true"),
+        perform_vad_trimming: str = Form("true"),
+        translation_strategy: str = Form("default"),
+        dubbing_strategy: str = Form("default"),
+        sophisticated_dub_timing: str = Form("true"),
+        subtitle_style: Optional[str] = Form(None),
+        persist_intermediate: str = Form("false"),
+        involve_mode: str = Form("false"),
+    ) -> StreamingResponse:
+        uploads_dir = UPLOADS_DIR
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+
+        provided_video_url = (video_url or "").strip() or None
+        source_media: Optional[str] = None
+        upload_path: Optional[Path] = None
+        upload_token: Optional[str] = None
+        remote_input_used = False
+        subtitle_style = (subtitle_style or "").strip() or None
+        if sep_model == "auto":
+            sep_model = general_cfg.get("default_models", {}).get("sep", "melband_roformer_big_beta5e.ckpt")
+
+        if file and file.filename:
+            upload_path = await persist_uploaded_file(file, uploads_dir)
+            source_media = str(upload_path)
+            upload_token = str(upload_path.relative_to(uploads_dir))
+        elif provided_video_url:
+            source_media = provided_video_url
+            remote_input_used = True
+        elif reuse_media_token:
+            cached_path = resolve_cached_media_token(reuse_media_token)
+            if not cached_path.exists():
+                raise HTTPException(400, "Cached media not found; please re-upload your file.")
+            source_media = str(cached_path)
+            upload_token = str(Path(reuse_media_token))
+        else:
+            raise HTTPException(400, "Provide either a media file or a video link.")
+
+        run_id = str(uuid.uuid4())
+        queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+
+        def report(event: Dict[str, Any]) -> None:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                logger.debug("Progress queue full; dropping event: %s", event)
+
+        async def run_pipeline() -> None:
+            nonlocal upload_token
+            await queue.put({"type": "run_id", "run_id": run_id})
+            token = PROGRESS_REPORTER.set(report)
+            try:
+                result = await dub(
+                    video_url=str(source_media),
+                    target_work=target_work,
+                    target_langs=target_langs,
+                    source_lang=source_lang,
+                    min_speakers=min_speakers,
+                    max_speakers=max_speakers,
+                    sep_model=sep_model,
+                    asr_model=asr_model,
+                    tr_model=tr_model,
+                    tts_model=tts_model,
+                    audio_sep=parse_bool(audio_sep),
+                    perform_vad_trimming=parse_bool(perform_vad_trimming),
+                    translation_strategy=translation_strategy,
+                    dubbing_strategy=dubbing_strategy,
+                    sophisticated_dub_timing=parse_bool(sophisticated_dub_timing),
+                    subtitle_style=subtitle_style,
+                    persist_intermediate=parse_bool(persist_intermediate),
+                    involve_mode=parse_bool(involve_mode),
+                    run_id=run_id,
+                )
+                if not upload_token:
+                    local_source = Path(result.get("source_media_local_path", "") or "")
+                    if local_source.exists():
+                        if remote_input_used:
+                            digest = hashlib.sha1((provided_video_url or str(local_source)).encode("utf-8")).hexdigest()
+                            cache_dir = uploads_dir / "remote" / digest
+                            cache_dir.mkdir(parents=True, exist_ok=True)
+                            cache_target = cache_dir / local_source.name
+                        else:
+                            cache_target = uploads_dir / local_source.name
+                        cache_target.parent.mkdir(parents=True, exist_ok=True)
+                        if local_source.resolve() != cache_target.resolve():
+                            await run_in_thread(shutil.copy2, local_source, cache_target)
+                        upload_token = str(cache_target.relative_to(uploads_dir))
+                languages_payload = {}
+                language_outputs = result.get("language_outputs") or {}
+                for lang, data in language_outputs.items():
+                    subtitles_aligned = data.get("subtitles", {}).get("aligned", {})
+                    intermediate_payload = {}
+                    for key, value in (data.get("intermediate_files") or {}).items():
+                        intermediate_payload[key] = build_file_payload(value)
+                    languages_payload[lang] = {
+                        "final_video": build_file_payload(data.get("final_video_path")),
+                        "final_audio": build_file_payload(data.get("final_audio_path")),
+                        "speech_track": build_file_payload(data.get("speech_track")),
+                        "subtitles": {
+                            "aligned": {
+                                "srt": build_file_payload(subtitles_aligned.get("srt")),
+                                "vtt": build_file_payload(subtitles_aligned.get("vtt")),
+                            }
+                        },
+                        "intermediate_files": intermediate_payload,
+                    }
+                event: Dict[str, Any] = {
+                    "type": "complete",
+                    "run_id": run_id,
+                    "workspace_id": result.get("workspace_id"),
+                    "final_video": build_file_payload(result.get("final_video_path")),
+                    "final_audio": build_file_payload(result.get("final_audio_path")),
+                    "speech_track": build_file_payload(result.get("speech_track")),
+                    "source_video": build_file_payload(result.get("source_video")),
+                    "default_language": result.get("default_language"),
+                    "available_languages": result.get("available_languages", []),
+                    "language_outputs": languages_payload,
+                    "models": result.get("models", {}),
+                    "subtitles": {
+                        "original": {
+                            "srt": build_file_payload(result.get("subtitles", {}).get("original", {}).get("srt")),
+                            "vtt": build_file_payload(result.get("subtitles", {}).get("original", {}).get("vtt")),
+                        },
+                        "aligned": {
+                            "srt": build_file_payload(result.get("subtitles", {}).get("aligned", {}).get("srt")),
+                            "vtt": build_file_payload(result.get("subtitles", {}).get("aligned", {}).get("vtt")),
+                        },
+                    },
+                    "intermediate_files": {
+                        key: build_file_payload(value)
+                        for key, value in (result.get("intermediate_files") or {}).items()
+                        if isinstance(value, (str, Path))
+                    },
+                    "timings": result.get("timings", {}),
+                    "cached_media_token": upload_token,
+                }
+                await queue.put(event)
+            except asyncio.CancelledError:
+                await queue.put({"type": "cancelled", "run_id": run_id})
+            except HTTPException as exc:
+                await queue.put({"type": "error", "run_id": run_id, "detail": exc.detail})
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Pipeline run_pipeline failed unexpectedly")
+                await queue.put({"type": "error", "run_id": run_id, "detail": str(exc)})
+            finally:
+                ACTIVE_JOBS.pop(run_id, None)
+                PROGRESS_REPORTER.reset(token)
+
+        task = asyncio.create_task(run_pipeline())
+        ACTIVE_JOBS[run_id] = task
+
+        async def event_stream():
+            sentinel = object()
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    yield "event: ping\ndata: {}\n\n"
+                    continue
+                if event is sentinel:
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("type") in ("complete", "error", "cancelled"):
+                    break
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")

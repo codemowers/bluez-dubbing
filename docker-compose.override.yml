@@ -1,0 +1,43 @@
+# Development overrides — bind-mount source and enable hot reload.
+# Applied automatically by `docker compose up`.
+# Skip with: docker compose -f docker-compose.yml up
+
+services:
+
+  asr:
+    volumes:
+      - .:/app
+      - model-cache:/root/.cache
+    command: >
+      uv run --project apps/backend/services/asr
+      uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+
+  translation:
+    volumes:
+      - .:/app
+      - model-cache:/root/.cache
+    command: >
+      uv run --project apps/backend/services/translation
+      uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+
+  tts:
+    volumes:
+      - .:/app
+      - model-cache:/root/.cache
+    command: >
+      uv run --project apps/backend/services/tts
+      uvicorn app.main:app --host 0.0.0.0 --port 8003 --reload
+
+  orchestrator:
+    volumes:
+      - .:/app
+      - model-cache:/root/.cache
+      - outs:/app/apps/backend/outs
+      - uploads:/app/apps/backend/uploads
+    command: >
+      uv run --project apps/backend/services/orchestrator
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  frontend:
+    volumes:
+      - ./apps/frontend:/usr/share/nginx/html:ro
